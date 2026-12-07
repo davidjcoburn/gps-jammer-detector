@@ -12,8 +12,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.core.content.FileProvider
 import com.gpsjammer.detector.data.IncidentDiagnosis
 import com.gpsjammer.detector.data.RfIncident
+import com.gpsjammer.detector.data.SignalCaptureRecorder
 import com.gpsjammer.detector.data.WatchdogStatus
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -97,16 +99,17 @@ private enum class HelpTopic(
   val terms: List<Pair<String, String>>
 ) {
   RF_STATUS(
-    title = "RF Status & Interference Score",
-    summary = "Combines Automatic Gain Control (AGC) drops and satellite signal degradation into a 0–100 interference score.",
+    title = "RF Status & Jam/Spoof Scores",
+    summary = "Separates RF Jamming (AGC drop + C/N0 loss) from GNSS Spoofing (normal/high C/N0 with geometry, location, or clock anomalies).",
     terms = listOf(
       "RF" to "Radio Frequency — the electromagnetic signals arriving at your phone's GPS antenna.",
       "GNSS" to "Global Navigation Satellite System — includes GPS (US), Galileo (EU), GLONASS (RU), and BeiDou (CN).",
-      "CLEAR (0–24)" to "AGC and signal strength are within normal baseline range.",
-      "ELEVATED NOISE (25–54)" to "Moderate RF noise floor rise (AGC down ≥ 3 dB) or signal drop.",
-      "LIKELY JAMMING (55–100)" to "Sharp AGC drop (≥ 6 dB below baseline) paired with broad C/N0 loss across satellites.",
-      "ANOMALY / SPOOFING" to "Unusually strong and overly uniform signal levels across many satellites, which can indicate a fake GPS transmitter.",
-      "Lock Baseline" to "Freezes your current clean outdoor AGC and C/N0 readings as the reference point."
+      "CLEAR (0–24)" to "AGC, C/N0, clock, and GPS/Network fix are all within normal baseline range.",
+      "ELEVATED NOISE (25–54)" to "Moderate RF noise floor rise (AGC down ≥ 3 dB) or minor spoofing/signal anomaly.",
+      "LIKELY JAMMING (Jam ≥ 55)" to "Sharp AGC drop (≥ 6 dB below baseline) paired with broad C/N0 loss across satellites.",
+      "ANOMALY / SPOOFING (Spoof ≥ 45)" to "Triggered by GPS vs. Network location divergence (>150 m), low-elevation satellites matching zenith C/N0, uniformly high C/N0 (mean >42, σ<1.8), GNSS clock discontinuities/drift (>5000 ns/s), or GNSS time offset (>60 s).",
+      "Lock Baseline" to "Freezes your current clean outdoor AGC and C/N0 readings as the reference point.",
+      "Record 30s" to "Manually records a 30-second .jsonl raw observable capture (including a 20-epoch pre-trigger buffer) for offline or AI analysis."
     )
   ),
   SIGNAL_HISTORY(
@@ -161,12 +164,14 @@ private enum class HelpTopic(
     )
   ),
   INCIDENT_LOG(
-    title = "Saved Incident Log",
-    summary = "Persistent history of every background RF burst triggered by Maps/Android Auto GPS dropouts or manual tests.",
+    title = "Saved Incident Log & Captures",
+    summary = "Persistent history of background RF bursts, auto-triggered jamming/spoofing captures, and manual 30s recordings.",
     terms = listOf(
-      "LIKELY JAMMING" to "AGC dropped sharply (≥ 5.5 dB) or interference score ≥ 55 during the 25s burst.",
+      "LIKELY JAMMING" to "AGC dropped sharply (≥ 5.5–6 dB) or Jam score ≥ 55.",
+      "POSSIBLE SPOOFING" to "Spoof score ≥ 45 from GPS/Network divergence, flat C/N0-vs-elevation, uniform high C/N0, or clock/time anomalies.",
       "TUNNEL / OBSTRUCTION" to "Satellite signals were weak or lost, but AGC stayed normal — indicating physical blockage (tunnel, garage, buildings) rather than an RF jammer.",
       "ELEVATED NOISE" to "Moderate RF noise rise (AGC down 3–5.5 dB).",
+      "Share .jsonl" to "Exports the captured raw GNSS observables (clock, per-band AGC, per-satellite C/N0 & Doppler, GnssStatus, GPS/Network fixes, and nav messages) for Python or AI deep-dive analysis.",
       "Coordinates" to "Logged from GPS if available, or Network (Wi-Fi/cell) fallback when GPS is jammed."
     )
   )
@@ -297,7 +302,10 @@ fun MainScreen(
           onClick = { activeHelp = HelpTopic.RF_STATUS }
         )
         ActionRow(
+          isRecording = state.isRecordingCapture,
+          epochsRecorded = state.captureEpochsRecorded,
           onCalibrate = { viewModel.calibrateBaseline() },
+          onRecordCapture = { viewModel.startManualCapture() },
           onResetTrail = { viewModel.resetTrail() }
         )
         BackgroundWatchdogCard(
@@ -346,6 +354,7 @@ fun MainScreen(
         )
         IncidentLogCard(
           incidents = incidents,
+          onShareCapture = { fileName -> shareCaptureFile(context, fileName) },
           onClear = { viewModel.clearIncidents() },
           onClick = { activeHelp = HelpTopic.INCIDENT_LOG }
         )
@@ -499,6 +508,21 @@ private fun ThreatStatusCard(
             fontFamily = FontFamily.Monospace,
             color = accent
           )
+          Text(
+            text = "Jam ${state.jammingScore} • Spoof ${state.spoofingScore}",
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            color = TextSecondary
+          )
+          if (state.isRecordingCapture) {
+            Text(
+              text = "● REC (${state.captureEpochsRecorded} ep)",
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
+              fontFamily = FontFamily.Monospace,
+              color = AccentRed
+            )
+          }
         }
       }
 
@@ -524,12 +548,15 @@ private fun ThreatStatusCard(
 
 @Composable
 private fun ActionRow(
+  isRecording: Boolean,
+  epochsRecorded: Int,
   onCalibrate: () -> Unit,
+  onRecordCapture: () -> Unit,
   onResetTrail: () -> Unit
 ) {
   Row(
     modifier = Modifier.fillMaxWidth(),
-    horizontalArrangement = Arrangement.spacedBy(10.dp)
+    horizontalArrangement = Arrangement.spacedBy(8.dp)
   ) {
     Button(
       onClick = onCalibrate,
@@ -537,14 +564,26 @@ private fun ActionRow(
       colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = BgDark),
       shape = RoundedCornerShape(10.dp)
     ) {
-      Text("Lock Baseline", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+      Text("Lock Baseline", fontWeight = FontWeight.Bold, fontSize = 12.sp)
     }
     OutlinedButton(
-      onClick = onResetTrail,
+      onClick = onRecordCapture,
+      enabled = !isRecording,
       modifier = Modifier.weight(1f),
       shape = RoundedCornerShape(10.dp)
     ) {
-      Text("Reset Trail", color = TextPrimary, fontSize = 13.sp)
+      Text(
+        text = if (isRecording) "REC ($epochsRecorded)" else "Record 30s",
+        color = if (isRecording) AccentRed else TextPrimary,
+        fontSize = 12.sp
+      )
+    }
+    OutlinedButton(
+      onClick = onResetTrail,
+      modifier = Modifier.weight(0.8f),
+      shape = RoundedCornerShape(10.dp)
+    ) {
+      Text("Reset", color = TextPrimary, fontSize = 12.sp)
     }
   }
 }
@@ -1090,6 +1129,7 @@ private fun SetupPill(
 @Composable
 private fun IncidentLogCard(
   incidents: List<RfIncident>,
+  onShareCapture: (String) -> Unit,
   onClear: () -> Unit,
   onClick: () -> Unit
 ) {
@@ -1166,8 +1206,13 @@ private fun IncidentLogCard(
                 color = TextSecondary
               )
             }
+            val scoreLine = if (inc.spoofingScore > 0) {
+              "${inc.triggerSource} • Score ${inc.peakScore}/100 (Spoof ${inc.spoofingScore})"
+            } else {
+              "${inc.triggerSource} • Score ${inc.peakScore}/100"
+            }
             Text(
-              text = "${inc.triggerSource} • Score ${inc.peakScore}/100",
+              text = scoreLine,
               fontSize = 11.sp,
               color = TextPrimary
             )
@@ -1183,6 +1228,24 @@ private fun IncidentLogCard(
                 fontFamily = FontFamily.Monospace,
                 color = AccentCyan
               )
+            }
+            if (inc.captureFileName != null) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Text(
+                  text = inc.captureFileName,
+                  fontSize = 10.sp,
+                  fontFamily = FontFamily.Monospace,
+                  color = TextSecondary,
+                  modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { onShareCapture(inc.captureFileName) }) {
+                  Text("Share .jsonl", fontSize = 11.sp, color = AccentCyan)
+                }
+              }
             }
           }
         }
@@ -1263,4 +1326,20 @@ private fun SectionHelpDialog(
       }
     }
   )
+}
+
+private fun shareCaptureFile(context: Context, fileName: String) {
+  val file = SignalCaptureRecorder.getCaptureFile(context, fileName) ?: return
+  val uri = FileProvider.getUriForFile(
+    context,
+    "${context.packageName}.fileprovider",
+    file
+  )
+  val sendIntent = Intent(Intent.ACTION_SEND).apply {
+    type = "application/x-ndjson"
+    putExtra(Intent.EXTRA_STREAM, uri)
+    putExtra(Intent.EXTRA_SUBJECT, "GNSS RF Capture: $fileName")
+    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+  }
+  context.startActivity(Intent.createChooser(sendIntent, "Export GNSS Capture"))
 }

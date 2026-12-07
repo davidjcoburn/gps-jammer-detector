@@ -21,13 +21,16 @@ data class RfIncident(
   val triggerSource: String,
   val diagnosis: IncidentDiagnosis,
   val peakScore: Int,
+  val spoofingScore: Int = 0,
   val minAgcDb: Double?,
   val agcDropDb: Double?,
   val minCn0DbHz: Double?,
   val latitude: Double?,
   val longitude: Double?,
   val locationProvider: String?,
-  val summary: String
+  val summary: String,
+  val captureFileName: String? = null,
+  val fingerprintSummary: String? = null
 )
 
 data class WatchdogStatus(
@@ -114,6 +117,7 @@ object IncidentStore {
         put("triggerSource", item.triggerSource)
         put("diagnosis", item.diagnosis.name)
         put("peakScore", item.peakScore)
+        put("spoofingScore", item.spoofingScore)
         item.minAgcDb?.let { put("minAgcDb", it) }
         item.agcDropDb?.let { put("agcDropDb", it) }
         item.minCn0DbHz?.let { put("minCn0DbHz", it) }
@@ -121,6 +125,8 @@ object IncidentStore {
         item.longitude?.let { put("longitude", it) }
         item.locationProvider?.let { put("locationProvider", it) }
         put("summary", item.summary)
+        item.captureFileName?.let { put("captureFileName", it) }
+        item.fingerprintSummary?.let { put("fingerprintSummary", it) }
       }
       arr.put(obj)
     }
@@ -146,13 +152,16 @@ object IncidentStore {
               triggerSource = obj.optString("triggerSource", "Unknown"),
               diagnosis = diagnosis,
               peakScore = obj.optInt("peakScore", 0),
+              spoofingScore = obj.optInt("spoofingScore", 0),
               minAgcDb = if (obj.has("minAgcDb")) obj.getDouble("minAgcDb") else null,
               agcDropDb = if (obj.has("agcDropDb")) obj.getDouble("agcDropDb") else null,
               minCn0DbHz = if (obj.has("minCn0DbHz")) obj.getDouble("minCn0DbHz") else null,
               latitude = if (obj.has("latitude")) obj.getDouble("latitude") else null,
               longitude = if (obj.has("longitude")) obj.getDouble("longitude") else null,
               locationProvider = if (obj.has("locationProvider")) obj.getString("locationProvider") else null,
-              summary = obj.optString("summary", "")
+              summary = obj.optString("summary", ""),
+              captureFileName = if (obj.has("captureFileName")) obj.getString("captureFileName") else null,
+              fingerprintSummary = if (obj.has("fingerprintSummary")) obj.getString("fingerprintSummary") else null
             )
           )
         }

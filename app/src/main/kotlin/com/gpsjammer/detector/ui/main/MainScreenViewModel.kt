@@ -36,6 +36,10 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     monitor.resetTrail()
   }
 
+  fun startManualCapture() {
+    monitor.startManualCapture("Manual 30s Capture")
+  }
+
   fun triggerManualBurst() {
     RfBurstCaptureService.trigger(
       context = getApplication<Application>().applicationContext,

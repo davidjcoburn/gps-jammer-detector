@@ -1,27 +1,28 @@
 package com.gpsjammer.detector.ui.main
 
-import com.gpsjammer.detector.data.DataRepository
-import junit.framework.TestCase.assertEquals
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.test.runTest
+import com.gpsjammer.detector.gnss.BandMetric
+import com.gpsjammer.detector.gnss.GnssTelemetryState
+import com.gpsjammer.detector.gnss.ThreatLevel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class MainScreenViewModelTest {
   @Test
-  fun uiState_initiallyLoading() = runTest {
-    val viewModel = MainScreenViewModel(FakeMyModelRepository())
-    assertEquals(viewModel.uiState.first(), MainScreenUiState.Loading)
+  fun defaultTelemetryState_startsWaitingWithZeroScores() {
+    val state = GnssTelemetryState()
+    assertEquals(ThreatLevel.WAITING, state.threatLevel)
+    assertEquals(0, state.interferenceScore)
+    assertEquals(0, state.jammingScore)
+    assertEquals(0, state.spoofingScore)
   }
 
   @Test
-  fun uiState_onItemSaved_isDisplayed() = runTest {
-    val viewModel = MainScreenViewModel(FakeMyModelRepository())
-    assertEquals(viewModel.uiState.first(), MainScreenUiState.Loading)
-  }
-}
+  fun bandMetric_agcDeltaComputedWhenBaselinePresent() {
+    val withBaseline = BandMetric("L1", 1575.42, agcDb = -18.5, baselineAgcDb = -12.0, avgCn0DbHz = 28.0, satCount = 5)
+    assertEquals(-6.5, withBaseline.agcDeltaDb!!, 0.001)
 
-private class FakeMyModelRepository : DataRepository {
-  override val data: Flow<List<String>> = flow { emit(listOf("Sample")) }
+    val withoutBaseline = BandMetric("L5", 1176.45, agcDb = -10.0, baselineAgcDb = null, avgCn0DbHz = 32.0, satCount = 4)
+    assertNull(withoutBaseline.agcDeltaDb)
+  }
 }

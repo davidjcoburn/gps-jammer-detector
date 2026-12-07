@@ -6,6 +6,7 @@ import android.location.GnssAutomaticGainControl
 import android.location.GnssMeasurement
 import android.location.GnssMeasurementRequest
 import android.location.GnssMeasurementsEvent
+import android.location.GnssNavigationMessage
 import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
@@ -13,16 +14,21 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import androidx.core.content.ContextCompat
+import com.gpsjammer.detector.data.CaptureSummary
+import com.gpsjammer.detector.data.IncidentDiagnosis
 import com.gpsjammer.detector.data.IncidentStore
+import com.gpsjammer.detector.data.RfIncident
+import com.gpsjammer.detector.data.SignalCaptureRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 class GnssJammingMonitor(private val context: Context) {
 
@@ -55,11 +61,26 @@ class GnssJammingMonitor(private val context: Context) {
   }
 
   private var latestLocation: Location? = null
+  private var latestGpsLocation: Location? = null
+  private var latestNetworkLocation: Location? = null
   private var visibleSatCount = 0
   private var usedSatCount = 0
+  private val satStatusMap = mutableMapOf<Pair<Int, Int>, SatStatusInfo>()
+  private var lastClockDiscontinuityCount: Int? = null
+  private var totalClockDiscontinuities = 0
 
   private val historyBuffer = ArrayDeque<HistoryPoint>(90)
   private val trailBuffer = mutableListOf<InterferenceSample>()
+
+  private val captureRecorder = SignalCaptureRecorder(context) { summary ->
+    onCaptureCompleted(summary)
+  }
+
+  private data class SatStatusInfo(
+    val elevationDeg: Float,
+    val azimuthDeg: Float,
+    val usedInFix: Boolean
+  )
 
   private val measurementsCallback = object : GnssMeasurementsEvent.Callback() {
     override fun onGnssMeasurementsReceived(eventArgs: GnssMeasurementsEvent) {
@@ -71,9 +92,19 @@ class GnssJammingMonitor(private val context: Context) {
     override fun onSatelliteStatusChanged(status: GnssStatus) {
       visibleSatCount = status.satelliteCount
       var used = 0
+      val updatedMap = mutableMapOf<Pair<Int, Int>, SatStatusInfo>()
       for (i in 0 until status.satelliteCount) {
-        if (status.usedInFix(i)) used++
+        val isUsed = status.usedInFix(i)
+        if (isUsed) used++
+        val key = status.getConstellationType(i) to status.getSvid(i)
+        updatedMap[key] = SatStatusInfo(
+          elevationDeg = status.getElevationDegrees(i),
+          azimuthDeg = status.getAzimuthDegrees(i),
+          usedInFix = isUsed
+        )
       }
+      satStatusMap.clear()
+      satStatusMap.putAll(updatedMap)
       usedSatCount = used
       _state.update {
         it.copy(
@@ -84,8 +115,26 @@ class GnssJammingMonitor(private val context: Context) {
     }
   }
 
+  private val navMessageCallback = object : GnssNavigationMessage.Callback() {
+    override fun onGnssNavigationMessageReceived(event: GnssNavigationMessage) {
+      captureRecorder.recordNavMessage(
+        tsMs = System.currentTimeMillis(),
+        svid = event.svid,
+        type = event.type,
+        submessageId = event.submessageId,
+        status = event.status,
+        data = event.data
+      )
+    }
+  }
+
   private val locationListener = object : LocationListener {
     override fun onLocationChanged(location: Location) {
+      if (location.provider == LocationManager.GPS_PROVIDER) {
+        latestGpsLocation = location
+      } else if (location.provider == LocationManager.NETWORK_PROVIDER) {
+        latestNetworkLocation = location
+      }
       // Prefer GPS when recent/accurate, otherwise accept network location
       // (critical during GPS jamming when GPS fixes drop out).
       val current = latestLocation
@@ -127,6 +176,9 @@ class GnssJammingMonitor(private val context: Context) {
     }
     runCatching {
       locationManager.registerGnssStatusCallback(executor, gnssStatusCallback)
+    }
+    runCatching {
+      locationManager.registerGnssNavigationMessageCallback(executor, navMessageCallback)
     }
     runCatching {
       if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
@@ -174,10 +226,63 @@ class GnssJammingMonitor(private val context: Context) {
 
   fun stop() {
     if (!_state.value.isMonitoring) return
+    captureRecorder.stopAndFinalizeIfRecording()
     runCatching { locationManager.unregisterGnssMeasurementsCallback(measurementsCallback) }
     runCatching { locationManager.unregisterGnssStatusCallback(gnssStatusCallback) }
+    runCatching { locationManager.unregisterGnssNavigationMessageCallback(navMessageCallback) }
     runCatching { locationManager.removeUpdates(locationListener) }
-    _state.update { it.copy(isMonitoring = false) }
+    _state.update { it.copy(isMonitoring = false, isRecordingCapture = false) }
+  }
+
+  fun startManualCapture(triggerSource: String = "Manual 30s Capture"): Boolean {
+    val st = _state.value
+    val started = captureRecorder.startCapture(
+      triggerSource = triggerSource,
+      hardwareModel = st.hardwareModel,
+      baselineAgcDb = baselinePrimaryAgc,
+      baselineCn0DbHz = baselineCn0
+    )
+    if (started) {
+      _state.update { it.copy(isRecordingCapture = true, captureEpochsRecorded = captureRecorder.currentEpochCount) }
+    }
+    return started
+  }
+
+  private fun onCaptureCompleted(summary: CaptureSummary) {
+    val diagnosis = when {
+      summary.peakSpoofingScore >= 45 && summary.peakJammingScore < 55 -> IncidentDiagnosis.POSSIBLE_SPOOFING
+      summary.peakJammingScore >= 55 -> IncidentDiagnosis.LIKELY_JAMMING
+      max(summary.peakJammingScore, summary.peakSpoofingScore) >= 25 -> IncidentDiagnosis.ELEVATED_NOISE
+      else -> IncidentDiagnosis.CLEAR
+    }
+    val now = System.currentTimeMillis()
+    IncidentStore.addIncident(
+      context,
+      RfIncident(
+        id = now,
+        timestampMs = now,
+        triggerSource = summary.triggerSource,
+        diagnosis = diagnosis,
+        peakScore = max(summary.peakJammingScore, summary.peakSpoofingScore),
+        spoofingScore = summary.peakSpoofingScore,
+        minAgcDb = summary.minAgcDb,
+        agcDropDb = summary.maxAgcDropDb,
+        minCn0DbHz = summary.minCn0DbHz,
+        latitude = summary.latitude,
+        longitude = summary.longitude,
+        locationProvider = summary.locationProvider,
+        summary = summary.fingerprintSummary,
+        captureFileName = summary.fileName,
+        fingerprintSummary = summary.fingerprintSummary
+      )
+    )
+    _state.update {
+      it.copy(
+        isRecordingCapture = false,
+        captureEpochsRecorded = 0,
+        lastCaptureFileName = summary.fileName
+      )
+    }
   }
 
   fun calibrateBaselineNow() {
@@ -319,70 +424,55 @@ class GnssJammingMonitor(private val context: Context) {
       )
     }
 
-    // 4. Score jamming & spoofing indicators
-    val reasons = mutableListOf<String>()
-    var score = 0
-
-    // AGC drop check (strongest RF jamming indicator)
-    var worstAgcDrop = 0.0
-    var worstAgcBand = ""
-    for (b in bandMetrics) {
-      val delta = b.agcDeltaDb
-      if (delta != null && delta < worstAgcDrop) {
-        worstAgcDrop = delta
-        worstAgcBand = b.bandName
-      }
+    // 4. Score jamming & spoofing indicators via GnssThreatAnalyzer
+    val satCn0Elevations = measurements.mapNotNull { m ->
+      val cn0 = m.cn0DbHz
+      if (!cn0.isFinite() || cn0 <= 0.0) return@mapNotNull null
+      val elev = satStatusMap[m.constellationType to m.svid]?.elevationDeg
+      SatCn0Elevation(cn0DbHz = cn0, elevationDegrees = elev)
     }
 
-    if (worstAgcDrop <= -6.0) {
-      score += 55
-      reasons.add("$worstAgcBand AGC dropped ${"%.1f".format(worstAgcDrop)} dB vs baseline")
-    } else if (worstAgcDrop <= -3.0) {
-      score += 30
-      reasons.add("$worstAgcBand AGC depressed ${"%.1f".format(worstAgcDrop)} dB")
+    val clock = event.clock
+    val discCount = clock.hardwareClockDiscontinuityCount
+    val discDelta = lastClockDiscontinuityCount?.let { prev -> max(0, discCount - prev) } ?: 0
+    lastClockDiscontinuityCount = discCount
+    if (discDelta > 0) totalClockDiscontinuities += discDelta
+
+    val driftNsPerSec = if (clock.hasDriftNanosPerSecond() && clock.driftNanosPerSecond.isFinite()) {
+      clock.driftNanosPerSecond
+    } else {
+      null
+    }
+    val gnssTimeMs = if (clock.hasFullBiasNanos()) {
+      val biasNs = if (clock.hasBiasNanos()) clock.biasNanos.toLong() else 0L
+      val gpsNs = clock.timeNanos - clock.fullBiasNanos - biasNs
+      315_964_800_000L + (gpsNs / 1_000_000L)
+    } else {
+      null
     }
 
-    // C/N0 degradation check
-    val cn0Drop = if (avgCn0 != null && baselineCn0 != null) avgCn0 - baselineCn0!! else 0.0
-    if (cn0Drop <= -8.0) {
-      score += 35
-      reasons.add("Avg C/N0 fell ${"%.1f".format(cn0Drop)} dB-Hz")
-    } else if (cn0Drop <= -4.5) {
-      score += 20
-      reasons.add("Avg C/N0 down ${"%.1f".format(cn0Drop)} dB-Hz")
-    }
+    val analysis = GnssThreatAnalyzer.analyze(
+      ThreatAnalysisInput(
+        bands = bandMetrics,
+        avgCn0DbHz = avgCn0,
+        baselineCn0DbHz = baselineCn0,
+        allCn0DbHz = allCn0,
+        satCn0Elevations = satCn0Elevations,
+        hasPrimaryAgc = primaryAgc != null,
+        gpsFix = latestGpsLocation?.toSnapshot(),
+        networkFix = latestNetworkLocation?.toSnapshot(),
+        clockInput = ClockAnomalyInput(
+          driftNanosPerSecond = driftNsPerSec,
+          discontinuityDelta = discDelta,
+          gnssTimeMs = gnssTimeMs,
+          systemTimeMs = now
+        )
+      )
+    )
 
-    if (avgCn0 != null && avgCn0 < 16.0 && measurements.isNotEmpty()) {
-      score += 15
-      reasons.add("Very low signal floor (${"%.1f".format(avgCn0)} dB-Hz)")
-    }
-
-    // Spoofing heuristic: abnormally high & unusually uniform C/N0 across many satellites
-    var spoofingSuspected = false
-    if (allCn0.size >= 6) {
-      val mean = allCn0.average()
-      val variance = allCn0.map { (it - mean) * (it - mean) }.average()
-      val stdDev = sqrt(variance)
-      if (mean > 42.0 && stdDev < 1.8) {
-        spoofingSuspected = true
-        score = max(score, 65)
-        reasons.add("Unusually uniform high C/N0 (mean ${"%.1f".format(mean)}, σ=${"%.1f".format(stdDev)})")
-      }
-    }
-
-    score = min(100, max(0, score))
-
-    val threatLevel = when {
-      measurements.isEmpty() && primaryAgc == null -> ThreatLevel.WAITING
-      spoofingSuspected -> ThreatLevel.POSSIBLE_SPOOFING
-      score >= 55 -> ThreatLevel.LIKELY_JAMMING
-      score >= 25 -> ThreatLevel.ELEVATED
-      else -> ThreatLevel.CLEAR
-    }
-
-    if (reasons.isEmpty() && threatLevel == ThreatLevel.CLEAR) {
-      reasons.add("AGC and C/N0 within normal baseline")
-    }
+    val score = analysis.interferenceScore
+    val threatLevel = analysis.threatLevel
+    val reasons = analysis.reasons
 
     // 5. Append to rolling sparkline history (last 90 samples)
     if (historyBuffer.size >= 90) {
@@ -420,10 +510,41 @@ class GnssJammingMonitor(private val context: Context) {
       }
     }
 
+    // 7. Feed JSONL ring-buffer recorder (auto-captures on jamming/spoofing)
+    val worstAgcDrop = bandMetrics.mapNotNull { it.agcDeltaDb }.minOrNull()
+    val affectedBands = bandMetrics.filter { (it.agcDeltaDb ?: 0.0) <= -2.5 }.map { it.bandName }
+    val epochJson = serializeEpochJson(
+      tsMs = now,
+      event = event,
+      analysis = analysis,
+      bandMetrics = bandMetrics
+    )
+    captureRecorder.recordEpoch(
+      epochJson = epochJson,
+      tsMs = now,
+      threatLevel = threatLevel,
+      jammingScore = analysis.jammingScore,
+      spoofingScore = analysis.spoofingScore,
+      primaryAgcDb = primaryAgc,
+      worstBandAgcDropDb = worstAgcDrop,
+      affectedBandNames = affectedBands,
+      avgCn0DbHz = avgCn0,
+      divergenceM = analysis.gpsNetworkDivergenceM,
+      discontinuityDelta = discDelta,
+      lat = loc?.latitude,
+      lon = loc?.longitude,
+      provider = loc?.provider,
+      hardwareModel = _state.value.hardwareModel,
+      baselineAgcDb = baselinePrimaryAgc,
+      baselineCn0DbHz = baselineCn0
+    )
+
     _state.update {
       it.copy(
         threatLevel = threatLevel,
         interferenceScore = score,
+        jammingScore = analysis.jammingScore,
+        spoofingScore = analysis.spoofingScore,
         reasons = reasons,
         bands = bandMetrics,
         primaryAgcDb = primaryAgc,
@@ -435,12 +556,122 @@ class GnssJammingMonitor(private val context: Context) {
         measurementCount = measurements.size,
         visibleSatellites = visibleSatCount,
         usedSatellites = usedSatCount,
+        gpsNetworkDivergenceM = analysis.gpsNetworkDivergenceM,
+        clockDriftNsPerSec = driftNsPerSec,
+        clockDiscontinuities = totalClockDiscontinuities,
+        isRecordingCapture = captureRecorder.isRecording,
+        captureEpochsRecorded = captureRecorder.currentEpochCount,
+        lastCaptureFileName = captureRecorder.lastCompletedFileName,
         history = historyBuffer.toList(),
         trail = trailBuffer.toList(),
         hotspot = computeHotspot(loc),
         lastUpdateMs = now
       )
     }
+  }
+
+  private fun Location.toSnapshot(): LocationFixSnapshot =
+    LocationFixSnapshot(
+      latitude = latitude,
+      longitude = longitude,
+      accuracyM = if (hasAccuracy()) accuracy else null,
+      timestampMs = time
+    )
+
+  private fun serializeEpochJson(
+    tsMs: Long,
+    event: GnssMeasurementsEvent,
+    analysis: ThreatAnalysisResult,
+    bandMetrics: List<BandMetric>
+  ): String {
+    val clk = event.clock
+    val clockObj = JSONObject().apply {
+      put("timeNanos", clk.timeNanos)
+      if (clk.hasFullBiasNanos()) put("fullBiasNanos", clk.fullBiasNanos)
+      if (clk.hasBiasNanos()) put("biasNanos", clk.biasNanos)
+      if (clk.hasBiasUncertaintyNanos()) put("biasUncertaintyNanos", clk.biasUncertaintyNanos)
+      if (clk.hasDriftNanosPerSecond()) put("driftNanosPerSecond", clk.driftNanosPerSecond)
+      put("discontinuityCount", clk.hardwareClockDiscontinuityCount)
+    }
+
+    val agcArr = JSONArray()
+    bandMetrics.forEach { b ->
+      if (b.agcDb != null) {
+        agcArr.put(
+          JSONObject().apply {
+            put("band", b.bandName)
+            put("freqMhz", b.frequencyMhz)
+            put("levelDb", b.agcDb)
+          }
+        )
+      }
+    }
+
+    val measArr = JSONArray()
+    event.measurements.forEach { m ->
+      measArr.put(
+        JSONObject().apply {
+          put("svid", m.svid)
+          put("constellation", m.constellationType)
+          if (m.hasCarrierFrequencyHz()) put("freqMhz", m.carrierFrequencyHz / 1_000_000.0)
+          put("cn0", m.cn0DbHz)
+          if (m.hasBasebandCn0DbHz()) put("basebandCn0", m.basebandCn0DbHz)
+          put("prRateMps", m.pseudorangeRateMetersPerSecond)
+          put("prRateUncMps", m.pseudorangeRateUncertaintyMetersPerSecond)
+          put("adrM", m.accumulatedDeltaRangeMeters)
+          put("adrState", m.accumulatedDeltaRangeState)
+          put("multipath", m.multipathIndicator)
+          put("state", m.state)
+        }
+      )
+    }
+
+    val statusArr = JSONArray()
+    satStatusMap.forEach { (key, info) ->
+      statusArr.put(
+        JSONObject().apply {
+          put("constellation", key.first)
+          put("svid", key.second)
+          put("elevDeg", info.elevationDeg)
+          put("azimDeg", info.azimuthDeg)
+          put("used", info.usedInFix)
+        }
+      )
+    }
+
+    val locObj = JSONObject().apply {
+      latestGpsLocation?.let { g ->
+        put("gps", JSONObject().apply {
+          put("lat", g.latitude)
+          put("lon", g.longitude)
+          if (g.hasAccuracy()) put("accM", g.accuracy)
+          if (g.hasSpeed()) put("speedMps", g.speed)
+          put("ageMs", tsMs - g.time)
+        })
+      }
+      latestNetworkLocation?.let { n ->
+        put("network", JSONObject().apply {
+          put("lat", n.latitude)
+          put("lon", n.longitude)
+          if (n.hasAccuracy()) put("accM", n.accuracy)
+          put("ageMs", tsMs - n.time)
+        })
+      }
+    }
+
+    return JSONObject().apply {
+      put("type", "epoch")
+      put("tsMs", tsMs)
+      put("threatLevel", analysis.threatLevel.name)
+      put("jammingScore", analysis.jammingScore)
+      put("spoofingScore", analysis.spoofingScore)
+      put("reasons", JSONArray(analysis.reasons))
+      put("clock", clockObj)
+      put("agc", agcArr)
+      put("measurements", measArr)
+      put("status", statusArr)
+      put("locations", locObj)
+    }.toString()
   }
 
   private fun computeHotspot(currentLoc: Location?): HotspotEstimate? {

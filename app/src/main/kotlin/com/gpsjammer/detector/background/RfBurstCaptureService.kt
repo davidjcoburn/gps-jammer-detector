@@ -122,10 +122,12 @@ class RfBurstCaptureService : Service() {
     localMonitor.start()
 
     var peakScore = 0
+    var peakSpoofingScore = 0
     var minAgcDb: Double? = null
     var worstAgcDropDb: Double? = null
     var minCn0DbHz: Double? = null
     var sawSpoofing = false
+    var lastSpoofReason: String? = null
     var maxSatMeasurements = 0
     var bestLat: Double? = null
     var bestLon: Double? = null
@@ -134,7 +136,11 @@ class RfBurstCaptureService : Service() {
     val collectorJob = scope.launch {
       localMonitor.state.collect { st ->
         if (st.interferenceScore > peakScore) peakScore = st.interferenceScore
-        if (st.threatLevel == ThreatLevel.POSSIBLE_SPOOFING) sawSpoofing = true
+        if (st.spoofingScore > peakSpoofingScore) peakSpoofingScore = st.spoofingScore
+        if (st.threatLevel == ThreatLevel.POSSIBLE_SPOOFING) {
+          sawSpoofing = true
+          lastSpoofReason = st.reasons.firstOrNull()
+        }
         if (st.measurementCount > maxSatMeasurements) maxSatMeasurements = st.measurementCount
 
         st.primaryAgcDb?.let { agc ->
@@ -168,7 +174,7 @@ class RfBurstCaptureService : Service() {
         sawSpoofing = sawSpoofing
       )
 
-      val summary = buildSummary(diagnosis, worstAgcDropDb, minCn0DbHz, maxSatMeasurements)
+      val summary = buildSummary(diagnosis, worstAgcDropDb, minCn0DbHz, maxSatMeasurements, lastSpoofReason)
       val now = System.currentTimeMillis()
       val incident = RfIncident(
         id = now,
@@ -176,6 +182,7 @@ class RfBurstCaptureService : Service() {
         triggerSource = triggerSource,
         diagnosis = diagnosis,
         peakScore = peakScore,
+        spoofingScore = peakSpoofingScore,
         minAgcDb = minAgcDb,
         agcDropDb = worstAgcDropDb,
         minCn0DbHz = minCn0DbHz,
@@ -218,7 +225,8 @@ class RfBurstCaptureService : Service() {
     diagnosis: IncidentDiagnosis,
     agcDropDb: Double?,
     minCn0: Double?,
-    maxMeas: Int
+    maxMeas: Int,
+    spoofReason: String?
   ): String {
     val agcPart = agcDropDb?.let { "AGC ${"%+.1f".format(it)} dB" } ?: "AGC normal"
     val cn0Part = minCn0?.let { "min C/N0 ${"%.1f".format(it)} dB-Hz" } ?: "$maxMeas raw meas"
@@ -226,7 +234,7 @@ class RfBurstCaptureService : Service() {
       IncidentDiagnosis.LIKELY_JAMMING -> "RF interference detected ($agcPart, $cn0Part)"
       IncidentDiagnosis.ELEVATED_NOISE -> "Elevated RF noise floor ($agcPart, $cn0Part)"
       IncidentDiagnosis.OBSTRUCTION_OR_TUNNEL -> "Weak sky view / tunnel — no RF jammer ($agcPart, $cn0Part)"
-      IncidentDiagnosis.POSSIBLE_SPOOFING -> "Anomalous uniform high C/N0 ($cn0Part)"
+      IncidentDiagnosis.POSSIBLE_SPOOFING -> spoofReason ?: "Spoofing anomaly detected ($agcPart, $cn0Part)"
       IncidentDiagnosis.CLEAR -> "RF spectrum clear ($agcPart, $cn0Part)"
     }
   }

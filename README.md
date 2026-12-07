@@ -6,7 +6,9 @@ Designed and tested on **Google Pixel** hardware (Android 13+ / API 33+, tested 
 
 ## Features
 
-- **Real-Time RF Status & Interference Score (`0–100`):** Classifies conditions into `CLEAR`, `ELEVATED NOISE`, `LIKELY JAMMING`, or `ANOMALY / SPOOFING` with live diagnostic reasons.
+- **Real-Time RF Status & Jam/Spoof Scores (`0–100`):** Separates `Jam` and `Spoof` scores to classify conditions into `CLEAR`, `ELEVATED NOISE`, `LIKELY JAMMING`, or `ANOMALY / SPOOFING` with live diagnostic reasons.
+- **Multi-Signal Spoofing Detection:** Detects GPS vs. Network (Wi-Fi/cell) location divergence, flat $C/N_0$-vs-elevation profiles (low-elevation satellites matching zenith strength), uniformly high $C/N_0$, and `GnssClock` discontinuities, abnormal drift, or time offsets.
+- **Dashcam-Style `.jsonl` Raw Observable Capture & Export:** Maintains a 20-epoch pre-trigger ring buffer and auto-records 30 seconds of raw `GnssClock`, per-band AGC, per-satellite `GnssMeasurement` (C/N0, baseband C/N0, Doppler, ADR, multipath), `GnssStatus`, GPS/Network fixes, and `GnssNavigationMessage` bytes on jamming/spoofing (or manually via **Record 30s**). Exports directly from the Incident Log via **Share .jsonl**.
 - **Live Signal History Graph:** 90-second dual-trace sparkline plotting **AGC (dB)** and **Average C/N0 (dB-Hz)**.
 - **Dual-Frequency RF Band Breakdown:** Separates AGC, baseline delta, and C/N0 across **L1 (`1575.4 MHz`)**, **L5 (`1176.5 MHz`)**, **L2**, **G1**, and **B1I** to spot single-band vs. broadband jammers.
 - **Walk / Drive Interference Locator:** Logs geo-tagged interference samples using GPS with automatic **Network (Wi-Fi/cell) fallback** when GPS lock degrades, calculating a weighted **Peak Zone** with distance (m) and compass bearing (°) from your current position.
@@ -24,7 +26,7 @@ Designed and tested on **Google Pixel** hardware (Android 13+ / API 33+, tested 
 | **Normal Sky View** | Stable near baseline | 30–45 dB-Hz outdoors | `CLEAR` |
 | **Tunnel / Garage / Buildings** | Stable (no RF noise rise) | Drops sharply / sats lost | `TUNNEL / OBSTRUCTION` |
 | **RF Jammer Nearby** | **Drops ≥ 5.5–6 dB** (front-end turns gain down) | Drops across visible satellites | `LIKELY JAMMING` |
-| **Possible Spoofer** | Anomalous / stable | Unusually high (>42 dB-Hz) & overly uniform (`σ < 1.8`) | `POSSIBLE SPOOFING` |
+| **Possible Spoofer** | Normal or mildly affected | Normal/high C/N0 + GPS/Network divergence, flat C/N0-vs-elevation, uniform C/N0 (`>42`, `σ<1.8`), or `GnssClock`/time anomalies | `POSSIBLE SPOOFING` |
 
 > **Note on Locating:** Smartphone GNSS antennas are omnidirectional, so a single stationary reading cannot determine bearing. Moving through the area while logging interference scores builds a weighted **Peak Zone** estimate.
 
@@ -59,9 +61,11 @@ adb shell am start -n com.gpsjammer.detector/.MainActivity
 
 ## Project Structure
 
-- `app/src/main/kotlin/com/gpsjammer/detector/gnss/GnssJammingMonitor.kt` — Raw `GnssMeasurementsEvent` (full tracking), per-band AGC/C/N0 analysis, adaptive/locked baseline, and hotspot triangulation
+- `app/src/main/kotlin/com/gpsjammer/detector/gnss/GnssJammingMonitor.kt` — Raw `GnssMeasurementsEvent`, `GnssStatus`, `GnssNavigationMessage`, independent GPS/Network tracking, and capture recording
+- `app/src/main/kotlin/com/gpsjammer/detector/gnss/GnssThreatAnalyzer.kt` — Pure-Kotlin jamming vs. spoofing scorer (AGC/C/N0, elevation correlation, GPS/Network divergence, `GnssClock` anomalies)
 - `app/src/main/kotlin/com/gpsjammer/detector/gnss/JammingModels.kt` — Telemetry, band, history, and hotspot data models
 - `app/src/main/kotlin/com/gpsjammer/detector/background/MapsWatchdogListenerService.kt` — Google Maps / Android Auto / Waze notification listener + zero-power `PASSIVE_PROVIDER` stall watchdog
 - `app/src/main/kotlin/com/gpsjammer/detector/background/RfBurstCaptureService.kt` — 25-second `location` Foreground Service burst analyzer & alert notifications
 - `app/src/main/kotlin/com/gpsjammer/detector/data/IncidentStore.kt` — Persistent JSON incident log and saved baseline store
-- `app/src/main/kotlin/com/gpsjammer/detector/ui/main/MainScreen.kt` — Jetpack Compose RF monitor, sparkline chart, locator, watchdog setup, incident log, and `?` help popovers
+- `app/src/main/kotlin/com/gpsjammer/detector/data/SignalCaptureRecorder.kt` — 20-epoch ring-buffer `.jsonl` recorder and on-device fingerprint summarizer
+- `app/src/main/kotlin/com/gpsjammer/detector/ui/main/MainScreen.kt` — Jetpack Compose RF monitor, sparkline chart, locator, watchdog setup, incident log with `.jsonl` export, and `?` help popovers
