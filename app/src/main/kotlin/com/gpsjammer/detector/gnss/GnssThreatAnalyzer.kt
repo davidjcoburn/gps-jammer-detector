@@ -18,7 +18,8 @@ data class LocationFixSnapshot(
   val latitude: Double,
   val longitude: Double,
   val accuracyM: Float?,
-  val timestampMs: Long
+  val timestampMs: Long,
+  val speedMps: Float? = null
 )
 
 data class ClockAnomalyInput(
@@ -51,7 +52,8 @@ data class ThreatAnalysisResult(
 
 object GnssThreatAnalyzer {
 
-  private const val MAX_FIX_AGE_FOR_DIVERGENCE_MS = 15_000L
+  private const val MAX_FIX_AGE_FOR_DIVERGENCE_MS = 10_000L
+  private const val COARSE_NETWORK_ACCURACY_M = 150.0
   private const val EARTH_RADIUS_M = 6_371_000.0
 
   fun analyze(input: ThreatAnalysisInput): ThreatAnalysisResult {
@@ -122,19 +124,37 @@ object GnssThreatAnalyzer {
     val gps = input.gpsFix
     val net = input.networkFix
     if (gps != null && net != null) {
-      val now = max(gps.timestampMs, net.timestampMs)
-      val gpsRecent = (now - gps.timestampMs) <= MAX_FIX_AGE_FOR_DIVERGENCE_MS
-      val netRecent = (now - net.timestampMs) <= MAX_FIX_AGE_FOR_DIVERGENCE_MS
-      if (gpsRecent && netRecent) {
+      val timeDeltaMs = abs(gps.timestampMs - net.timestampMs)
+      if (timeDeltaMs <= MAX_FIX_AGE_FOR_DIVERGENCE_MS) {
         val distM = haversineMeters(gps.latitude, gps.longitude, net.latitude, net.longitude).toFloat()
         divergenceM = distM
-        val thresholdM = max(150.0, 2.0 * (net.accuracyM?.toDouble() ?: 50.0))
-        if (distM > thresholdM * 3.0) {
-          spoofingScore += 65
-          reasons.add("GPS vs Network diverge ${distM.roundToInt()} m")
-        } else if (distM > thresholdM) {
-          spoofingScore += 45
-          reasons.add("GPS vs Network diverge ${distM.roundToInt()} m")
+        val timeDeltaSec = timeDeltaMs / 1000.0
+        val speedMps = max(gps.speedMps?.toDouble() ?: 0.0, net.speedMps?.toDouble() ?: 0.0)
+        val motionAllowanceM = speedMps * timeDeltaSec * 1.35
+        val netAccM = net.accuracyM?.toDouble() ?: 100.0
+        val gpsAccM = gps.accuracyM?.toDouble() ?: 15.0
+
+        if (netAccM > COARSE_NETWORK_ACCURACY_M) {
+          // Coarse cell-tower fixes routinely have 1-3 km error; require extreme divergence
+          // to flag spoofing on their own, and only elevate on moderate-to-large divergence.
+          val extremeThresholdM = max(10_000.0, 10.0 * netAccM) + motionAllowanceM
+          val coarseThresholdM = max(2_000.0, 5.0 * netAccM) + motionAllowanceM
+          if (distM > extremeThresholdM) {
+            spoofingScore += 50
+            reasons.add("GPS vs Network diverge ${distM.roundToInt()} m")
+          } else if (distM > coarseThresholdM) {
+            spoofingScore += 25
+            reasons.add("GPS vs coarse Network diverge ${distM.roundToInt()} m")
+          }
+        } else {
+          val baseThresholdM = max(200.0, 2.5 * netAccM + 2.0 * gpsAccM) + motionAllowanceM
+          if (distM > baseThresholdM * 3.0) {
+            spoofingScore += 50
+            reasons.add("GPS vs Network diverge ${distM.roundToInt()} m")
+          } else if (distM > baseThresholdM) {
+            spoofingScore += 25
+            reasons.add("GPS vs Network diverge ${distM.roundToInt()} m")
+          }
         }
       }
     }

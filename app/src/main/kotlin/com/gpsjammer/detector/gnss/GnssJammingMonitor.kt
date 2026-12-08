@@ -575,7 +575,8 @@ class GnssJammingMonitor(private val context: Context) {
       latitude = latitude,
       longitude = longitude,
       accuracyM = if (hasAccuracy()) accuracy else null,
-      timestampMs = time
+      timestampMs = time,
+      speedMps = if (hasSpeed()) speed else null
     )
 
   private fun serializeEpochJson(

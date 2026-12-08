@@ -103,4 +103,66 @@ class GnssThreatAnalyzerTest {
     assertEquals(ThreatLevel.POSSIBLE_SPOOFING, result.threatLevel)
     assertTrue(result.spoofingScore >= 60)
   }
+
+  @Test
+  fun drivingWithStaleNetworkFix_returnsClear() {
+    // Reproduces highway driving (30 m/s) where network fix lags by 6s (~180-200 m behind GPS).
+    val result = GnssThreatAnalyzer.analyze(
+      ThreatAnalysisInput(
+        bands = listOf(BandMetric("L1", 1575.42, -12.0, -12.0, 35.0, 8)),
+        avgCn0DbHz = 35.0,
+        baselineCn0DbHz = 35.0,
+        allCn0DbHz = listOf(26.0, 30.0, 34.0, 38.0, 41.0, 42.0),
+        satCn0Elevations = emptyList(),
+        hasPrimaryAgc = true,
+        gpsFix = LocationFixSnapshot(42.0018, -71.200, 6f, 16_000L, speedMps = 30f), // ~200m north
+        networkFix = LocationFixSnapshot(42.0000, -71.200, 73f, 10_000L),
+        clockInput = ClockAnomalyInput(10.0, 0, 16_000L, 16_000L)
+      )
+    )
+
+    assertEquals(ThreatLevel.CLEAR, result.threatLevel)
+    assertEquals(0, result.spoofingScore)
+  }
+
+  @Test
+  fun coarseCellTowerNetworkFix_doesNotFlagPossibleSpoofing() {
+    // Reproduces a coarse 400m cell-tower fix ~2.7 km away from accurate GPS.
+    val result = GnssThreatAnalyzer.analyze(
+      ThreatAnalysisInput(
+        bands = listOf(BandMetric("L1", 1575.42, -12.0, -12.0, 35.0, 8)),
+        avgCn0DbHz = 35.0,
+        baselineCn0DbHz = 35.0,
+        allCn0DbHz = listOf(26.0, 30.0, 34.0, 38.0, 41.0, 42.0),
+        satCn0Elevations = emptyList(),
+        hasPrimaryAgc = true,
+        gpsFix = LocationFixSnapshot(42.0403, -71.2438, 7.3f, 10_000L, speedMps = 17.1f),
+        networkFix = LocationFixSnapshot(42.0320, -71.2130, 400f, 10_020L),
+        clockInput = ClockAnomalyInput(6.0, 0, 10_020L, 10_020L)
+      )
+    )
+
+    assertEquals(ThreatLevel.ELEVATED, result.threatLevel)
+    assertTrue(result.spoofingScore < 45)
+  }
+
+  @Test
+  fun veryStaleNetworkFix_ignoredForDivergence() {
+    val result = GnssThreatAnalyzer.analyze(
+      ThreatAnalysisInput(
+        bands = listOf(BandMetric("L1", 1575.42, -12.0, -12.0, 35.0, 8)),
+        avgCn0DbHz = 35.0,
+        baselineCn0DbHz = 35.0,
+        allCn0DbHz = listOf(26.0, 30.0, 34.0, 38.0, 41.0, 42.0),
+        satCn0Elevations = emptyList(),
+        hasPrimaryAgc = true,
+        gpsFix = LocationFixSnapshot(42.0050, -71.200, 6f, 22_000L, speedMps = 20f),
+        networkFix = LocationFixSnapshot(42.0000, -71.200, 50f, 10_000L), // 12s older
+        clockInput = ClockAnomalyInput(10.0, 0, 22_000L, 22_000L)
+      )
+    )
+
+    assertEquals(ThreatLevel.CLEAR, result.threatLevel)
+    assertEquals(0, result.spoofingScore)
+  }
 }
