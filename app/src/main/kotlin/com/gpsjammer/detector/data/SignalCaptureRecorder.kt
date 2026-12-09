@@ -94,15 +94,21 @@ class SignalCaptureRecorder(
   ): Boolean {
     if (activeWriter != null) return false
     val now = System.currentTimeMillis()
-    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
+    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(now))
     val safeTag = triggerSource
       .lowercase(Locale.US)
       .replace(Regex("[^a-z0-9]+"), "_")
       .trim('_')
       .take(24)
       .ifEmpty { "capture" }
-    val fileName = "gnss_${stamp}_${safeTag}.jsonl"
-    val file = File(capturesDir(context), fileName)
+    var fileName = "gnss_${stamp}_${safeTag}.jsonl"
+    var file = File(capturesDir(context), fileName)
+    var suffix = 1
+    while (file.exists()) {
+      fileName = "gnss_${stamp}_${suffix}_${safeTag}.jsonl"
+      file = File(capturesDir(context), fileName)
+      suffix++
+    }
 
     return runCatching {
       val writer = BufferedWriter(FileWriter(file, false))
