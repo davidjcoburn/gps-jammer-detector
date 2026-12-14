@@ -30,7 +30,10 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-class GnssJammingMonitor(private val context: Context) {
+class GnssJammingMonitor(
+  private val context: Context,
+  private val recordIncidentsFromCaptures: Boolean = true
+) {
 
   private val locationManager =
     context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
@@ -68,6 +71,7 @@ class GnssJammingMonitor(private val context: Context) {
   private val satStatusMap = mutableMapOf<Pair<Int, Int>, SatStatusInfo>()
   private var lastClockDiscontinuityCount: Int? = null
   private var totalClockDiscontinuities = 0
+  private var consecutiveSecondaryAgcDropEpochs = 0
 
   private val historyBuffer = ArrayDeque<HistoryPoint>(90)
   private val trailBuffer = mutableListOf<InterferenceSample>()
@@ -255,27 +259,29 @@ class GnssJammingMonitor(private val context: Context) {
       max(summary.peakJammingScore, summary.peakSpoofingScore) >= 25 -> IncidentDiagnosis.ELEVATED_NOISE
       else -> IncidentDiagnosis.CLEAR
     }
-    val now = System.currentTimeMillis()
-    IncidentStore.addIncident(
-      context,
-      RfIncident(
-        id = now,
-        timestampMs = now,
-        triggerSource = summary.triggerSource,
-        diagnosis = diagnosis,
-        peakScore = max(summary.peakJammingScore, summary.peakSpoofingScore),
-        spoofingScore = summary.peakSpoofingScore,
-        minAgcDb = summary.minAgcDb,
-        agcDropDb = summary.maxAgcDropDb,
-        minCn0DbHz = summary.minCn0DbHz,
-        latitude = summary.latitude,
-        longitude = summary.longitude,
-        locationProvider = summary.locationProvider,
-        summary = summary.fingerprintSummary,
-        captureFileName = summary.fileName,
-        fingerprintSummary = summary.fingerprintSummary
+    if (recordIncidentsFromCaptures) {
+      val now = System.currentTimeMillis()
+      IncidentStore.addIncident(
+        context,
+        RfIncident(
+          id = now,
+          timestampMs = now,
+          triggerSource = summary.triggerSource,
+          diagnosis = diagnosis,
+          peakScore = max(summary.peakJammingScore, summary.peakSpoofingScore),
+          spoofingScore = summary.peakSpoofingScore,
+          minAgcDb = summary.minAgcDb,
+          agcDropDb = summary.maxAgcDropDb,
+          minCn0DbHz = summary.minCn0DbHz,
+          latitude = summary.latitude,
+          longitude = summary.longitude,
+          locationProvider = summary.locationProvider,
+          summary = summary.fingerprintSummary,
+          captureFileName = summary.fileName,
+          fingerprintSummary = summary.fingerprintSummary
+        )
       )
-    )
+    }
     _state.update {
       it.copy(
         isRecordingCapture = false,
@@ -451,6 +457,11 @@ class GnssJammingMonitor(private val context: Context) {
       null
     }
 
+    val hasSecondaryAgcDrop = bandMetrics.any {
+      it.bandName != "L1" && it.bandName != "G1" && (it.agcDeltaDb ?: 0.0) <= -6.0
+    }
+    consecutiveSecondaryAgcDropEpochs = if (hasSecondaryAgcDrop) consecutiveSecondaryAgcDropEpochs + 1 else 0
+
     val analysis = GnssThreatAnalyzer.analyze(
       ThreatAnalysisInput(
         bands = bandMetrics,
@@ -466,7 +477,8 @@ class GnssJammingMonitor(private val context: Context) {
           discontinuityDelta = discDelta,
           gnssTimeMs = gnssTimeMs,
           systemTimeMs = now
-        )
+        ),
+        consecutiveSecondaryAgcDropEpochs = consecutiveSecondaryAgcDropEpochs
       )
     )
 
@@ -512,6 +524,7 @@ class GnssJammingMonitor(private val context: Context) {
 
     // 7. Feed JSONL ring-buffer recorder (auto-captures on jamming/spoofing)
     val worstAgcDrop = bandMetrics.mapNotNull { it.agcDeltaDb }.minOrNull()
+    val minBandAgc = bandMetrics.mapNotNull { it.agcDb }.minOrNull()
     val affectedBands = bandMetrics.filter { (it.agcDeltaDb ?: 0.0) <= -2.5 }.map { it.bandName }
     val epochJson = serializeEpochJson(
       tsMs = now,
@@ -525,7 +538,7 @@ class GnssJammingMonitor(private val context: Context) {
       threatLevel = threatLevel,
       jammingScore = analysis.jammingScore,
       spoofingScore = analysis.spoofingScore,
-      primaryAgcDb = primaryAgc,
+      primaryAgcDb = minBandAgc ?: primaryAgc,
       worstBandAgcDropDb = worstAgcDrop,
       affectedBandNames = affectedBands,
       avgCn0DbHz = avgCn0,

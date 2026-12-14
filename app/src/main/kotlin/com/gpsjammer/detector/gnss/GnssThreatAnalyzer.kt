@@ -38,7 +38,8 @@ data class ThreatAnalysisInput(
   val hasPrimaryAgc: Boolean,
   val gpsFix: LocationFixSnapshot?,
   val networkFix: LocationFixSnapshot?,
-  val clockInput: ClockAnomalyInput?
+  val clockInput: ClockAnomalyInput?,
+  val consecutiveSecondaryAgcDropEpochs: Int = 1
 )
 
 data class ThreatAnalysisResult(
@@ -64,25 +65,36 @@ object GnssThreatAnalyzer {
     // 1. Jamming indicators: AGC drop & C/N0 degradation
     var worstAgcDrop = 0.0
     var worstAgcBand = ""
+    var isPrimaryBandAffected = false
     for (b in input.bands) {
       val delta = b.agcDeltaDb
       if (delta != null && delta < worstAgcDrop) {
         worstAgcDrop = delta
         worstAgcBand = b.bandName
       }
-    }
-
-    if (worstAgcDrop <= -6.0) {
-      jammingScore += 55
-      reasons.add("$worstAgcBand AGC dropped ${"%.1f".format(worstAgcDrop)} dB vs baseline")
-    } else if (worstAgcDrop <= -3.0) {
-      jammingScore += 30
-      reasons.add("$worstAgcBand AGC depressed ${"%.1f".format(worstAgcDrop)} dB")
+      if (delta != null && delta <= -3.0 && (b.bandName == "L1" || b.bandName == "G1")) {
+        isPrimaryBandAffected = true
+      }
     }
 
     val avgCn0 = input.avgCn0DbHz
     val baselineCn0 = input.baselineCn0DbHz
     val cn0Drop = if (avgCn0 != null && baselineCn0 != null) avgCn0 - baselineCn0 else 0.0
+    val hasCn0Corroboration = cn0Drop <= -3.0 || (avgCn0 != null && avgCn0 < 18.0 && input.allCn0DbHz.isNotEmpty())
+
+    if (worstAgcDrop <= -6.0) {
+      if (isPrimaryBandAffected || hasCn0Corroboration || input.consecutiveSecondaryAgcDropEpochs >= 3) {
+        jammingScore += 55
+        reasons.add("$worstAgcBand AGC dropped ${"%.1f".format(worstAgcDrop)} dB vs baseline")
+      } else {
+        jammingScore += 30
+        reasons.add("$worstAgcBand AGC transient ${"%.1f".format(worstAgcDrop)} dB")
+      }
+    } else if (worstAgcDrop <= -3.0) {
+      jammingScore += 30
+      reasons.add("$worstAgcBand AGC depressed ${"%.1f".format(worstAgcDrop)} dB")
+    }
+
     if (cn0Drop <= -8.0) {
       jammingScore += 35
       reasons.add("Avg C/N0 fell ${"%.1f".format(cn0Drop)} dB-Hz")

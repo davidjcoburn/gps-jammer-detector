@@ -34,21 +34,26 @@ class MapsWatchdogListenerService : NotificationListenerService() {
       "gps unavailable"
     )
 
-    private const val STALL_THRESHOLD_MS = 8_000L
-    private const val CHECK_INTERVAL_MS = 3_000L
+    private const val STALL_THRESHOLD_MS = 25_000L
+    private const val CHECK_INTERVAL_MS = 5_000L
+    private const val FIXES_TO_ARM = 3
   }
 
   private val handler = Handler(Looper.getMainLooper())
   private var locationManager: LocationManager? = null
   private var passiveArmed = false
   private var lastPassiveGpsFixMs = 0L
+  private var consecutiveGpsFixes = 0
   private var sawGpsFixSinceNavStart = false
 
   private val passiveLocationListener = object : LocationListener {
     override fun onLocationChanged(location: Location) {
       if (location.provider == LocationManager.GPS_PROVIDER) {
         lastPassiveGpsFixMs = System.currentTimeMillis()
-        sawGpsFixSinceNavStart = true
+        consecutiveGpsFixes++
+        if (consecutiveGpsFixes >= FIXES_TO_ARM) {
+          sawGpsFixSinceNavStart = true
+        }
       }
     }
 
@@ -61,8 +66,9 @@ class MapsWatchdogListenerService : NotificationListenerService() {
       if (!passiveArmed) return
       val now = System.currentTimeMillis()
       if (sawGpsFixSinceNavStart && (now - lastPassiveGpsFixMs) >= STALL_THRESHOLD_MS) {
-        // Reset flag so we don't fire repeatedly until GPS recovers or cooldown expires
+        // Require sustained GPS recovery (FIXES_TO_ARM fixes) before re-arming
         sawGpsFixSinceNavStart = false
+        consecutiveGpsFixes = 0
         RfBurstCaptureService.trigger(
           context = this@MapsWatchdogListenerService,
           triggerSource = "Passive GPS Stall (Nav Active)"
@@ -170,6 +176,7 @@ class MapsWatchdogListenerService : NotificationListenerService() {
 
     if (registered) {
       passiveArmed = true
+      consecutiveGpsFixes = 0
       sawGpsFixSinceNavStart = false
       lastPassiveGpsFixMs = System.currentTimeMillis()
       handler.removeCallbacks(stallCheckRunnable)
@@ -180,6 +187,7 @@ class MapsWatchdogListenerService : NotificationListenerService() {
   private fun disarmPassiveWatchdog() {
     if (!passiveArmed) return
     passiveArmed = false
+    consecutiveGpsFixes = 0
     sawGpsFixSinceNavStart = false
     handler.removeCallbacks(stallCheckRunnable)
     runCatching {

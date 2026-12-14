@@ -165,4 +165,52 @@ class GnssThreatAnalyzerTest {
     assertEquals(ThreatLevel.CLEAR, result.threatLevel)
     assertEquals(0, result.spoofingScore)
   }
+
+  @Test
+  fun transientSecondaryBandAgcDip_withNormalL1AndCn0_isElevatedOnly() {
+    val result = GnssThreatAnalyzer.analyze(
+      ThreatAnalysisInput(
+        bands = listOf(
+          BandMetric("L1", 1575.42, 20.0, 20.0, 26.0, 12),
+          BandMetric("L5", 1176.45, 14.0, 20.0, 24.0, 6)
+        ),
+        avgCn0DbHz = 25.0,
+        baselineCn0DbHz = 25.5,
+        allCn0DbHz = listOf(22.0, 24.0, 26.0, 28.0),
+        satCn0Elevations = emptyList(),
+        hasPrimaryAgc = true,
+        gpsFix = null,
+        networkFix = null,
+        clockInput = null,
+        consecutiveSecondaryAgcDropEpochs = 1
+      )
+    )
+
+    assertEquals(ThreatLevel.ELEVATED, result.threatLevel)
+    assertEquals(30, result.jammingScore)
+  }
+
+  @Test
+  fun sustainedSecondaryBandAgcDip_escalatesToLikelyJamming() {
+    val result = GnssThreatAnalyzer.analyze(
+      ThreatAnalysisInput(
+        bands = listOf(
+          BandMetric("L1", 1575.42, 20.0, 20.0, 26.0, 12),
+          BandMetric("1207 MHz", 1207.14, 14.0, 20.0, 24.0, 6)
+        ),
+        avgCn0DbHz = 25.0,
+        baselineCn0DbHz = 25.5,
+        allCn0DbHz = listOf(22.0, 24.0, 26.0, 28.0),
+        satCn0Elevations = emptyList(),
+        hasPrimaryAgc = true,
+        gpsFix = null,
+        networkFix = null,
+        clockInput = null,
+        consecutiveSecondaryAgcDropEpochs = 3
+      )
+    )
+
+    assertEquals(ThreatLevel.LIKELY_JAMMING, result.threatLevel)
+    assertEquals(55, result.jammingScore)
+  }
 }
