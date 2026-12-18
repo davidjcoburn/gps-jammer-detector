@@ -213,4 +213,66 @@ class GnssThreatAnalyzerTest {
     assertEquals(ThreatLevel.LIKELY_JAMMING, result.threatLevel)
     assertEquals(55, result.jammingScore)
   }
+
+  @Test
+  fun highwayDrivingWithFrozenNetworkCoordinate_doesNotFlagPossibleSpoofing() {
+    // Reproduces 2026-12-15 17:10:50 event: GPS moving at 29 m/s (~65 mph) with 5.6 m accuracy,
+    // while Network re-emits the same 100 m coordinate with a refreshed timestamp.
+    val result = GnssThreatAnalyzer.analyze(
+      ThreatAnalysisInput(
+        bands = listOf(BandMetric("L1", 1575.42, 20.0, 20.0, 33.0, 12)),
+        avgCn0DbHz = 33.0,
+        baselineCn0DbHz = 28.0,
+        allCn0DbHz = listOf(26.0, 30.0, 33.0, 36.0, 39.0, 41.0),
+        satCn0Elevations = listOf(
+          SatCn0Elevation(26.0, 12f),
+          SatCn0Elevation(28.0, 15f),
+          SatCn0Elevation(39.0, 65f),
+          SatCn0Elevation(41.0, 72f)
+        ),
+        hasPrimaryAgc = true,
+        gpsFix = LocationFixSnapshot(41.9535, -71.3193, 5.6f, 42_000L, speedMps = 28.8f),
+        networkFix = LocationFixSnapshot(
+          latitude = 41.9577,
+          longitude = -71.2995,
+          accuracyM = 100f,
+          timestampMs = 39_000L,
+          positionTimestampMs = 10_000L // Coordinate has not moved in 32s
+        ),
+        clockInput = ClockAnomalyInput(12.0, 0, 42_000L, 42_000L)
+      )
+    )
+
+    assertEquals(ThreatLevel.CLEAR, result.threatLevel)
+    assertEquals(0, result.spoofingScore)
+  }
+
+  @Test
+  fun unreportedZeroElevationSatellites_doNotTriggerFlatElevationSpoofing() {
+    // Reproduces 2026-12-17 captures: BeiDou sats with elevDeg=0 (unknown ephemeris) and high C/N0
+    // must not be treated as low-elevation satellites matching zenith strength.
+    val result = GnssThreatAnalyzer.analyze(
+      ThreatAnalysisInput(
+        bands = listOf(BandMetric("L1", 1575.42, 20.0, 20.0, 33.5, 12)),
+        avgCn0DbHz = 33.5,
+        baselineCn0DbHz = 27.9,
+        allCn0DbHz = listOf(24.5, 25.0, 35.1, 36.0, 42.3, 47.7),
+        satCn0Elevations = listOf(
+          SatCn0Elevation(24.5, 11f),
+          SatCn0Elevation(25.0, 17f),
+          SatCn0Elevation(42.3, 0f),
+          SatCn0Elevation(47.7, 0f),
+          SatCn0Elevation(35.1, 58f),
+          SatCn0Elevation(36.0, 68f)
+        ),
+        hasPrimaryAgc = true,
+        gpsFix = LocationFixSnapshot(41.9713, -71.5083, 5.6f, 10_000L, speedMps = 11.5f),
+        networkFix = null,
+        clockInput = ClockAnomalyInput(3.7, 0, 10_000L, 10_000L)
+      )
+    )
+
+    assertEquals(ThreatLevel.CLEAR, result.threatLevel)
+    assertEquals(0, result.spoofingScore)
+  }
 }

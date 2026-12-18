@@ -19,7 +19,8 @@ data class LocationFixSnapshot(
   val longitude: Double,
   val accuracyM: Float?,
   val timestampMs: Long,
-  val speedMps: Float? = null
+  val speedMps: Float? = null,
+  val positionTimestampMs: Long = timestampMs
 )
 
 data class ClockAnomalyInput(
@@ -120,7 +121,10 @@ object GnssThreatAnalyzer {
     }
 
     // 3. Spoofing indicator B: Low-elevation satellites as strong as zenith satellites
-    val lowElev = input.satCn0Elevations.filter { it.elevationDegrees != null && it.elevationDegrees in 0f..20f }
+    // Exclude 0f: GnssStatus reports elevDeg=0 when ephemeris/elevation is unknown (e.g., BeiDou).
+    val lowElev = input.satCn0Elevations.filter {
+      it.elevationDegrees != null && it.elevationDegrees > 0f && it.elevationDegrees <= 20f
+    }
     val highElev = input.satCn0Elevations.filter { it.elevationDegrees != null && it.elevationDegrees >= 55f }
     if (lowElev.size >= 2 && highElev.size >= 2) {
       val lowAvg = lowElev.map { it.cn0DbHz }.average()
@@ -136,7 +140,9 @@ object GnssThreatAnalyzer {
     val gps = input.gpsFix
     val net = input.networkFix
     if (gps != null && net != null) {
-      val timeDeltaMs = abs(gps.timestampMs - net.timestampMs)
+      val gpsMoving = (gps.speedMps ?: 0f) >= 5.0f
+      val effectiveNetTs = if (gpsMoving) min(net.timestampMs, net.positionTimestampMs) else net.timestampMs
+      val timeDeltaMs = abs(gps.timestampMs - effectiveNetTs)
       if (timeDeltaMs <= MAX_FIX_AGE_FOR_DIVERGENCE_MS) {
         val distM = haversineMeters(gps.latitude, gps.longitude, net.latitude, net.longitude).toFloat()
         divergenceM = distM
@@ -160,8 +166,10 @@ object GnssThreatAnalyzer {
           }
         } else {
           val baseThresholdM = max(200.0, 2.5 * netAccM + 2.0 * gpsAccM) + motionAllowanceM
+          val isMovingWithCoarseWifiOrCell = gpsMoving && gpsAccM <= 15.0 && netAccM >= 80.0
           if (distM > baseThresholdM * 3.0) {
-            spoofingScore += 50
+            val points = if (isMovingWithCoarseWifiOrCell && distM < 5_000f) 35 else 50
+            spoofingScore += points
             reasons.add("GPS vs Network diverge ${distM.roundToInt()} m")
           } else if (distM > baseThresholdM) {
             spoofingScore += 25

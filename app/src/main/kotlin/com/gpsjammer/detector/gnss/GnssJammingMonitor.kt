@@ -66,6 +66,9 @@ class GnssJammingMonitor(
   private var latestLocation: Location? = null
   private var latestGpsLocation: Location? = null
   private var latestNetworkLocation: Location? = null
+  private var lastNetworkMoveLat: Double? = null
+  private var lastNetworkMoveLon: Double? = null
+  private var lastNetworkMoveTimeMs: Long = 0L
   private var visibleSatCount = 0
   private var usedSatCount = 0
   private val satStatusMap = mutableMapOf<Pair<Int, Int>, SatStatusInfo>()
@@ -138,6 +141,15 @@ class GnssJammingMonitor(
         latestGpsLocation = location
       } else if (location.provider == LocationManager.NETWORK_PROVIDER) {
         latestNetworkLocation = location
+        val prevLat = lastNetworkMoveLat
+        val prevLon = lastNetworkMoveLon
+        if (prevLat == null || prevLon == null ||
+          GnssThreatAnalyzer.haversineMeters(prevLat, prevLon, location.latitude, location.longitude) > 20.0
+        ) {
+          lastNetworkMoveLat = location.latitude
+          lastNetworkMoveLon = location.longitude
+          lastNetworkMoveTimeMs = location.time
+        }
       }
       // Prefer GPS when recent/accurate, otherwise accept network location
       // (critical during GPS jamming when GPS fixes drop out).
@@ -471,7 +483,9 @@ class GnssJammingMonitor(
         satCn0Elevations = satCn0Elevations,
         hasPrimaryAgc = primaryAgc != null,
         gpsFix = latestGpsLocation?.toSnapshot(),
-        networkFix = latestNetworkLocation?.toSnapshot(),
+        networkFix = latestNetworkLocation?.toSnapshot(
+          positionTimestampMs = if (lastNetworkMoveTimeMs > 0L) lastNetworkMoveTimeMs else latestNetworkLocation?.time ?: 0L
+        ),
         clockInput = ClockAnomalyInput(
           driftNanosPerSecond = driftNsPerSec,
           discontinuityDelta = discDelta,
@@ -583,13 +597,14 @@ class GnssJammingMonitor(
     }
   }
 
-  private fun Location.toSnapshot(): LocationFixSnapshot =
+  private fun Location.toSnapshot(positionTimestampMs: Long = time): LocationFixSnapshot =
     LocationFixSnapshot(
       latitude = latitude,
       longitude = longitude,
       accuracyM = if (hasAccuracy()) accuracy else null,
       timestampMs = time,
-      speedMps = if (hasSpeed()) speed else null
+      speedMps = if (hasSpeed()) speed else null,
+      positionTimestampMs = positionTimestampMs
     )
 
   private fun serializeEpochJson(
